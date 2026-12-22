@@ -71,6 +71,12 @@ class TrueNASScaleClient:
         self._event_callbacks: List[Callable[[Dict[str, Any]], None]] = []
         self._realtime_data: Dict[str, Any] = {}
         self._connected = False
+        # Only one reconnect runs at a time, shared by all callers.
+        self._connect_lock = asyncio.Lock()
+        self._connecting_task: Optional[asyncio.Task] = None
+        self._connect_attempts = 0
+        self._last_connect_error: Optional[TrueNASAPIError] = None
+        self._good_path = path
 
     @property
     def is_connected(self) -> bool:
@@ -85,7 +91,36 @@ class TrueNASScaleClient:
         return f"{protocol}://{self.host}:{self.port}{endpoint_path}"
 
     async def connect(self) -> bool:
-        """Connect to TrueNAS WebSocket endpoint and authenticate."""
+        """Connect to TrueNAS, sharing one attempt between concurrent callers."""
+        attempt = self._connect_attempts
+        async with self._connect_lock:
+            if self._connected and self._ws and not self._ws.closed:
+                return True
+            if self._connect_attempts != attempt and self._last_connect_error:
+                # Another caller just tried and failed while this one waited.
+                err = self._last_connect_error
+                raise type(err)(str(err)) from err
+            self._connecting_task = asyncio.current_task()
+            self._last_connect_error = None
+            try:
+                await self._stop_listener()
+                return await self._connect()
+            except TrueNASAPIError as err:
+                self._last_connect_error = err
+                raise
+            finally:
+                self._connect_attempts += 1
+                self._connecting_task = None
+
+    async def _stop_listener(self) -> None:
+        """Stop the current listener and wait until it has really ended."""
+        task, self._listen_task = self._listen_task, None
+        if task and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+            await asyncio.wait([task])
+
+    async def _connect(self) -> bool:
+        """Open the WebSocket and authenticate. Only call while holding the lock."""
         if self._session is None:
             self._session = aiohttp.ClientSession()
             self._own_session = True
@@ -104,7 +139,8 @@ class TrueNASScaleClient:
             ssl_context = await loop.run_in_executor(None, _create_ssl_context)
 
         # Candidate WebSocket paths to attempt
-        candidate_paths = [self.path, "/api/current", "/api/v2.0", "/websocket"]
+        # Start from the last path that worked, not the last one that failed.
+        candidate_paths = [self._good_path, "/api/current", "/api/v2.0", "/websocket"]
         unique_paths = []
         for p in candidate_paths:
             if p not in unique_paths:
@@ -115,19 +151,21 @@ class TrueNASScaleClient:
             self.path = p
             _LOGGER.debug("Attempting WebSocket connection to %s", self.ws_url)
             try:
-                self._ws = await self._session.ws_connect(
-                    self.ws_url,
-                    ssl=ssl_context if self.use_ssl else False,
-                    autoping=True,
-                    heartbeat=30.0,
-                    timeout=5.0,
-                )
+                async with asyncio.timeout(15):
+                    self._ws = await self._session.ws_connect(
+                        self.ws_url,
+                        ssl=ssl_context if self.use_ssl else False,
+                        autoping=True,
+                        heartbeat=30.0,
+                        timeout=5.0,
+                    )
                 self._connected = True
                 self._listen_task = asyncio.create_task(self._listen_loop())
 
                 # Perform login
                 await self.login()
                 _LOGGER.info("Connected and authenticated to TrueNAS Scale at %s", self.ws_url)
+                self._good_path = p
                 return True
             except TrueNASAuthError as err:
                 self._connected = False
@@ -139,8 +177,7 @@ class TrueNASScaleClient:
                 self._fail_pending_requests(
                     TrueNASConnectionError(f"Connection failed: {err}")
                 )
-                if self._listen_task and not self._listen_task.done():
-                    self._listen_task.cancel()
+                await self._stop_listener()
                 if self._ws and not self._ws.closed:
                     await self._ws.close()
                 last_err = err
@@ -152,8 +189,7 @@ class TrueNASScaleClient:
         """Close WebSocket connection."""
         self._connected = False
         self._fail_pending_requests(TrueNASConnectionError("Connection closed by client"))
-        if self._listen_task and not self._listen_task.done():
-            self._listen_task.cancel()
+        await self._stop_listener()
         if self._ws and not self._ws.closed:
             await self._ws.close()
         self._ws = None
@@ -238,9 +274,12 @@ class TrueNASScaleClient:
         timeout: float = 15.0,
     ) -> Any:
         """Execute a JSON-RPC 2.0 method call."""
-        if not self._connected or not self._ws or self._ws.closed:
-            if method.startswith("auth."):
-                raise TrueNASConnectionError("Not connected to WebSocket during authentication")
+        in_connect = self._connecting_task is not None and asyncio.current_task() is self._connecting_task
+        disconnected = not self._connected or not self._ws or self._ws.closed
+        if disconnected and (in_connect or method.startswith("auth.")):
+            raise TrueNASConnectionError("Not connected to WebSocket during authentication")
+        if disconnected or (self._connecting_task is not None and not in_connect):
+            # Reconnect, or wait for the login that is already in progress.
             await self.connect()
 
         req_id = self._req_id
@@ -278,22 +317,39 @@ class TrueNASScaleClient:
         return await self.call("core.subscribe", [collection])
 
     async def _listen_loop(self) -> None:
-        """Background loop reading WebSocket messages."""
-        while self._connected and self._ws and not self._ws.closed:
-            try:
-                msg = await self._ws.receive()
-                if msg.type == aiohttp.WSMsgType.TEXT:
-                    data = json.loads(msg.data)
-                    self._handle_message(data)
-                elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                    _LOGGER.warning("TrueNAS WebSocket connection closed or encountered an error")
-                    self._connected = False
-                    self._fail_pending_requests(TrueNASConnectionError("WebSocket connection lost"))
+        """Read one WebSocket until it ends. Never retries a failed read."""
+        ws = self._ws
+        try:
+            while self._connected and ws and not ws.closed:
+                try:
+                    msg = await ws.receive()
+                except Exception as err:
+                    _LOGGER.error("Error in TrueNAS WebSocket listen loop, disconnecting: %s", err)
                     break
-            except asyncio.CancelledError:
-                break
-            except Exception as err:
-                _LOGGER.error("Error in TrueNAS WebSocket listen loop: %s", err)
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    try:
+                        self._handle_message(json.loads(msg.data))
+                    except Exception as err:
+                        _LOGGER.error("Could not handle TrueNAS WebSocket message: %s", err)
+                elif msg.type in (
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.CLOSING,
+                    aiohttp.WSMsgType.CLOSED,
+                    aiohttp.WSMsgType.ERROR,
+                ):
+                    _LOGGER.warning("TrueNAS WebSocket connection closed or encountered an error")
+                    break
+        except asyncio.CancelledError:
+            return
+        # Only touch shared state if a newer connection has not replaced this one.
+        if ws is self._ws:
+            self._connected = False
+            self._fail_pending_requests(TrueNASConnectionError("WebSocket connection lost"))
+            if ws and not ws.closed:
+                try:
+                    await ws.close()
+                except Exception as err:
+                    _LOGGER.debug("Error closing WebSocket: %s", err)
 
     def _fail_pending_requests(self, exc: Exception) -> None:
         """Reject all pending requests with an exception."""
